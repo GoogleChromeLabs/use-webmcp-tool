@@ -440,6 +440,102 @@ describe("result normalization", () => {
       content: [{ type: "text", text: "#7 for sarah" }],
     });
   });
+
+  describe("with outputSchema", () => {
+    const outputSchema = {
+      type: "object",
+      properties: { flights: { type: "array" } },
+      required: ["flights"],
+    };
+
+    it("passes through plain objects untouched when outputSchema is set", async () => {
+      const payload = { flights: [] };
+      const response = await executeWith({
+        outputSchema,
+        execute: () => payload,
+      });
+      expect(response).toBe(payload);
+    });
+
+    it("passes through primitives, arrays, and null/undefined untouched when outputSchema is set", async () => {
+      expect(
+        await executeWith({ outputSchema: { type: "string" }, execute: () => "blue" })
+      ).toBe("blue");
+      expect(
+        await executeWith({ outputSchema: { type: "number" }, execute: () => 42 })
+      ).toBe(42);
+      expect(
+        await executeWith({ outputSchema: { type: "array" }, execute: () => [1, 2] })
+      ).toEqual([1, 2]);
+      expect(
+        await executeWith({ outputSchema: { type: "null" }, execute: () => null })
+      ).toBeNull();
+      expect(
+        await executeWith({ outputSchema: {}, execute: () => {} })
+      ).toBeUndefined();
+    });
+
+    it("applies formatOutput and passes the result through untouched when outputSchema is set", async () => {
+      const response = await executeWith(
+        {
+          outputSchema: {
+            type: "object",
+            properties: { ink: { type: "string" } },
+            required: ["ink"],
+          },
+          execute: () => ({ raw: "blue" }),
+          formatOutput: (result) => ({ ink: result.raw }),
+        }
+      );
+      expect(response).toEqual({ ink: "blue" });
+    });
+
+    it("passes through structured error payloads untouched without calling onError", async () => {
+      const onError = vi.fn();
+      const payload = { error: "Pass departure and arrival airport codes." };
+      const response = await executeWith({
+        outputSchema: {
+          anyOf: [
+            outputSchema,
+            { type: "object", properties: { error: { type: "string" } }, required: ["error"] },
+          ],
+        },
+        execute: () => payload,
+        onError,
+      });
+      expect(response).toBe(payload);
+      expect(onError).not.toHaveBeenCalled();
+    });
+
+    it("still reports thrown or returned Errors via onError and isError", async () => {
+      const onError = vi.fn();
+      const boom = new Error("unexpected failure");
+      const thrownResponse = await executeWith({
+        outputSchema,
+        execute: () => {
+          throw boom;
+        },
+        onError,
+      });
+      expect(thrownResponse).toEqual({
+        content: [{ type: "text", text: "unexpected failure" }],
+        isError: true,
+      });
+      expect(onError).toHaveBeenCalledWith(boom);
+
+      const returnedError = new Error("returned failure");
+      const returnedResponse = await executeWith({
+        outputSchema,
+        execute: () => returnedError,
+        onError,
+      });
+      expect(returnedResponse).toEqual({
+        content: [{ type: "text", text: "returned failure" }],
+        isError: true,
+      });
+      expect(onError).toHaveBeenCalledWith(returnedError);
+    });
+  });
 });
 
 describe("error normalization", () => {

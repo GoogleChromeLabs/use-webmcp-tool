@@ -151,6 +151,10 @@ export function useWebMCP({
                 // A returned Error gets the same treatment as a thrown one:
                 // `onError`, then an `isError` result.
                 if (shaped instanceof Error) throw shaped;
+                // When `outputSchema` is declared, pass the shaped value
+                // through untouched so it matches the schema instead of being
+                // wrapped in an MCP `{ content }` envelope.
+                if (outputSchema) return shaped;
                 return toToolResponse(shaped);
               } catch (error) {
                 if (options?.signal?.aborted) throw error;

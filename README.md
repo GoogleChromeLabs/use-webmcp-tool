@@ -89,7 +89,7 @@ const { supported, registered, error } = useWebMCP({
   annotations,    // WebMCP.ToolAnnotations object with readOnlyHint/untrustedContentHint/consequentialHint (optional)
   execute,        // (args, { signal }) => result | Promise<result> (required)
   enabled = true, // boolean — register only while true
-  formatOutput,   // (result, args) => any — optional shaper before MCP normalization
+  formatOutput,   // (result, args) => any — optional shaper for the execute result
   onError,        // (error) => void — optional side-effect when execute throws
 });
 ```
@@ -106,7 +106,9 @@ const { supported, registered, error } = useWebMCP({
 
 `execute` receives `(args, { signal })`, where `signal` is an [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) provided by the browser/agent to handle cancellation if the call is aborted or timed out.
 
-Return values are normalized:
+When `outputSchema` is set, the return value (after `formatOutput`, if provided) is passed through untouched to the browser so it matches the declared schema. For recoverable errors in `outputSchema` tools, return a schema-matching payload (such as `{ error: "..." }` allowed via `anyOf`) rather than throwing.
+
+When `outputSchema` is omitted, return values are normalized:
 
 - a **string** → `{ content: [{ type: "text", text }] }`
 - **`undefined`/`null`** (no return) → `{ content: [] }` (success, no payload)
@@ -120,6 +122,6 @@ Return values are normalized:
 
 ## Tests
 
-[`useWebMCP.test.jsx`](./useWebMCP.test.jsx) (vitest + jsdom + `@testing-library/react`, 36 tests) covers the registration lifecycle (mount/unmount, StrictMode, `enabled`, late injection, registration errors), re-registration identity (execute changes don't churn, content-equal schemas don't churn, name changes do), options and cancellation signals (`execute(args, { signal })`), and the full result/error normalization matrix including thrown non-Errors and returned `Error`s.
+[`useWebMCP.test.jsx`](./useWebMCP.test.jsx) (vitest + jsdom + `@testing-library/react`, 44 tests) covers the registration lifecycle (mount/unmount, StrictMode, `enabled`, late injection, registration errors), re-registration identity (execute changes don't churn, content-equal schemas don't churn, name changes do), options and cancellation signals (`execute(args, { signal })`), and the full result/error normalization matrix including `outputSchema` pass-through, thrown non-Errors, and returned `Error`s.
 
 Run with `npm install && npm test`.
