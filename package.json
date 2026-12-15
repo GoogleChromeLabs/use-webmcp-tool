@@ -52,6 +52,6 @@
     "vitest": "^5.0.0"
   },
   "dependencies": {
-    "webmcp-types": "^0.1.7"
+    "webmcp-types": "^0.2.1"
   }
 }
