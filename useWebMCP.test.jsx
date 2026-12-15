@@ -507,32 +507,28 @@ describe("result normalization", () => {
       expect(onError).not.toHaveBeenCalled();
     });
 
-    it("still reports thrown or returned Errors via onError and isError", async () => {
+    it("calls onError and rethrows thrown or returned Errors when outputSchema is set", async () => {
       const onError = vi.fn();
       const boom = new Error("unexpected failure");
-      const thrownResponse = await executeWith({
-        outputSchema,
-        execute: () => {
-          throw boom;
-        },
-        onError,
-      });
-      expect(thrownResponse).toEqual({
-        content: [{ type: "text", text: "unexpected failure" }],
-        isError: true,
-      });
+      await expect(
+        executeWith({
+          outputSchema,
+          execute: () => {
+            throw boom;
+          },
+          onError,
+        })
+      ).rejects.toBe(boom);
       expect(onError).toHaveBeenCalledWith(boom);
 
       const returnedError = new Error("returned failure");
-      const returnedResponse = await executeWith({
-        outputSchema,
-        execute: () => returnedError,
-        onError,
-      });
-      expect(returnedResponse).toEqual({
-        content: [{ type: "text", text: "returned failure" }],
-        isError: true,
-      });
+      await expect(
+        executeWith({
+          outputSchema,
+          execute: () => returnedError,
+          onError,
+        })
+      ).rejects.toBe(returnedError);
       expect(onError).toHaveBeenCalledWith(returnedError);
     });
   });

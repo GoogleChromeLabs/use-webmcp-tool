@@ -148,19 +148,15 @@ export function useWebMCP({
                 const result = await executeRef.current(args, options);
                 const format = formatOutputRef.current;
                 const shaped = format ? format(result, args) : result;
-                // A returned Error gets the same treatment as a thrown one:
-                // `onError`, then an `isError` result.
+                // Treat a returned Error like a thrown one (`JSON.stringify(err)` is `{}`).
                 if (shaped instanceof Error) throw shaped;
-                // When `outputSchema` is declared, pass the shaped value
-                // through untouched so it matches the schema instead of being
-                // wrapped in an MCP `{ content }` envelope.
+                // With `outputSchema`, return the raw value so it matches the schema.
                 if (outputSchema) return shaped;
                 return toToolResponse(shaped);
               } catch (error) {
                 if (options?.signal?.aborted) throw error;
-                if (onErrorRef.current) {
-                  onErrorRef.current(error);
-                }
+                onErrorRef.current?.(error);
+                if (outputSchema) throw error;
                 return toErrorResponse(error);
               }
             },

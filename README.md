@@ -113,10 +113,12 @@ When `outputSchema` is omitted, return values are normalized:
 - a **string** → `{ content: [{ type: "text", text }] }`
 - **`undefined`/`null`** (no return) → `{ content: [] }` (success, no payload)
 - a value that is **already** `{ content: [...] }` → passed through untouched
-- a **thrown value** — Error or not (`throw "not signed in"`, `throw { code: 403 }` both count) → `{ content: [{ type: "text", text }], isError: true }`, after `onError`. A failure must never read as success to the agent.
-- a **returned `Error`** → treated exactly like a throw: `onError` fires, then an `isError` result
-- a throw or rejection **after `signal` aborts** → rethrown as is, without `onError`: a cancelled call is not a tool error
 - anything else (object/array/number) → JSON-serialized into a text block
+
+Errors and cancellation (always applies):
+
+- a **thrown value** — Error or not (`throw "not signed in"`, `throw { code: 403 }` both count) — or a **returned `Error`**: calls `onError`, then returns `{ content: [{ type: "text", text }], isError: true }` when `outputSchema` is omitted, or rethrows so the browser reports an execution failure when `outputSchema` is set
+- a throw or rejection **after `signal` aborts** → rethrown as is, without `onError`: a cancelled call is not a tool error
 
 ---
 
