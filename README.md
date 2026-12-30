@@ -1,10 +1,8 @@
 # Use-Webmcp-Tool
 
-A hook that registers a [WebMCP](https://github.com/webmachinelearning/webmcp) tool with the browser and ties its lifecycle to a React component.
+A hook that registers a [WebMCP](https://webmachinelearning.github.io/webmcp/) tool with the browser and ties its lifecycle to a React component.
 
-> This is maintained by Chrome, and will be updated with any spec changes. The spec is `🧪` experimental, so the hook feature-detects and degrades to a no-op everywhere the API is absent.
-
-**Status / accuracy note (2026-06-05):** Built against the current WebMCP spec, which exposes the imperative API on **`document.modelContext`** (`registerTool` + an `AbortSignal` for unregistration).
+> This is maintained by Chrome, and will be updated with any spec changes. The hook feature-detects and degrades to a no-op everywhere the API is absent.
 
 ---
 
@@ -20,41 +18,16 @@ Requires React 18+ as a peer dependency. Ships as ESM with TypeScript types incl
 
 ## What it does
 
-WebMCP lets a page expose JavaScript functions as "tools" that an AI agent (browser-built-in, iframe-hosted, or extension) can discover and call. The site author can expose functionality, and the agent uses this instead of scraping the DOM, a11y tree, or using screenshots.
+WebMCP lets a page expose JavaScript functions as "tools" that an AI agent (browser-built-in, iframe-hosted, or extension) or another document can discover and call. The site author can expose functionality, and the agent uses this instead of scraping the DOM, a11y tree, or using screenshots.
 
-The raw imperative API looks like this:
+The raw WebMCP API looks like this:
 
 ```js
 const controller = new AbortController();
 
-document.modelContext.registerTool({
+window.toolManager.registerTool({
   name: "add-todo",
-  description: "Add a new item to the user's active todo list",
-  inputSchema: {
-    type: "object",
-    properties: {
-      text: { type: "string", description: "The text content of the todo item" },
-    },
-    required: ["text"],
-  },
-  async execute({ text }) {
-    await addTodoItemToCollection(text);
-    return { content: [{ type: "text", text: `Added todo item: "${text}" successfully.` }] };
-  },
-}, { signal: controller.signal });
-
-// Unregister later:
-controller.abort();
-```
-
-`useWebMCP` wraps that imperative, lifecycle-bound API in the declarative, lifecycle-managed model React developers already use for everything else:
-
-```jsx
-import { useWebMCP } from "use-webmcp-tool";
-
-function TodoTools({ addTodo }) {
-  const { supported, registered } = useWebMCP({
-    name: "add-todo",
+  naturalLanguageProperties: {
     description: "Add a new item to the user's active todo list",
     inputSchema: {
       type: "object",
@@ -63,9 +36,55 @@ function TodoTools({ addTodo }) {
       },
       required: ["text"],
     },
+    outputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "number" },
+        text: { type: "string" },
+      },
+      required: ["id", "text"],
+    },
+  },
+  async execute({ text }) {
+    const { id } = await addTodo(text);
+    return { id, text };
+  },
+  signal: controller.signal,
+});
+
+// Unregister later:
+controller.abort();
+```
+
+`useWebMCP` wraps that lifecycle-bound API in the declarative, lifecycle-managed model React developers already use for everything else:
+
+```jsx
+import { useWebMCP } from "use-webmcp-tool";
+
+function TodoTools({ addTodo }) {
+  const { supported, registered } = useWebMCP({
+    name: "add-todo",
+    naturalLanguageProperties: {
+      description: "Add a new item to the user's active todo list",
+      inputSchema: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "The text content of the todo item" },
+        },
+        required: ["text"],
+      },
+      outputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "number" },
+          text: { type: "string" },
+        },
+        required: ["id", "text"],
+      },
+    },
     async execute({ text }) {
-      addTodo(text);
-      return `Added todo item: "${text}" successfully.`;
+      const { id } = await addTodo(text);
+      return { id, text };
     },
   });
 
@@ -80,70 +99,95 @@ The tool is registered when the component mounts and **unregistered automaticall
 
 ## API
 
+`useWebMCP(tool, options?)` accepts a [`ToolManagerTool`](https://webmachinelearning.github.io/webmcp/#dictdef-toolmanagertool) dictionary (without `signal`, which the hook manages) and an optional React hook options object:
+
 ```ts
-const { supported, registered, error } = useWebMCP({
-  name,           // string — tool identifier (required)
-  description,    // string — natural-language description for the agent (required)
-  inputSchema,    // JSON Schema object describing args (optional)
-  outputSchema,   // JSON Schema object describing the result (optional)
-  annotations,    // WebMCP.ToolAnnotations object with readOnlyHint/untrustedContentHint/consequentialHint (optional)
-  execute,        // (args, { signal }) => result | Promise<result> (required)
-  enabled = true, // boolean — register only while true
-  pending = false, // boolean — while true, tell the browser the tools aren't ready yet
-  formatOutput,   // (result, args) => any — optional shaper for the execute result
-  onError,        // (error) => void — optional side-effect when execute throws
-});
+const { supported, registered, error } = useWebMCP(
+  {
+    name,                         // string — tool identifier (required)
+    naturalLanguageProperties,    // WebMCP.NaturalLanguageProperties — { title?, description, inputSchema, outputSchema, annotations? } (optional)
+    execute,                      // (args, { signal }) => result | Promise<result> (required)
+    exposedToOrigins,             // string[] — origins allowed to discover and execute this tool via ToolSource (optional)
+    composedUnderAncestorOrigins, // string[] — ancestor origins under which the browser agent may compose this tool, or ["*"] (optional)
+  },
+  {
+    enabled = true,               // boolean — register only while true
+    pending = false,              // boolean — while true, tell the browser the tools aren't ready yet
+    formatOutput,                 // (result, args) => any — optional shaper for the execute result
+    onError,                      // (error) => void — optional side-effect when execute throws
+  }
+);
 ```
+
+**`naturalLanguageProperties`**
+
+- `title` (`string`, optional) — human-readable label for display in user interfaces
+- `description` (`string`, required) — natural-language description for the agent (must not be empty)
+- `inputSchema` (`object`, required) — JSON Schema describing the tool's input arguments
+- `outputSchema` (`object`, required) — JSON Schema describing the expected result structure
+- `annotations` (`WebMCP.ToolAnnotations`, optional) — semantic hints:
+  - `effectHint`: `"unknown" | "none" | "modifies" | "consequential"`
+  - `outputTrustHint`: `"unknown" | "trusted" | "untrusted"`
+  - `audienceHint`: `"unknown" | "user" | "developer"`
+
+Only tools with `naturalLanguageProperties` are exposed to the browser agent; their inputs and outputs are JSON-serialized. Omitting `naturalLanguageProperties` registers a document-to-document tool (discoverable via `ToolSource`), whose inputs and outputs are structured-cloned.
 
 **Returns**
 
-| field        | type             | meaning                                                              |
-| ------------ | ---------------- | -------------------------------------------------------------------- |
-| `supported`  | `boolean`        | `document.modelContext` exists in this environment.                  |
-| `registered` | `boolean`        | The tool is currently registered with the browser.                   |
-| `error`      | `Error \| null`  | Registration error, e.g. `NotAllowedError` from a `tools` permissions policy. |
+| field        | type             | meaning                                                                                              |
+| ------------ | ---------------- | ---------------------------------------------------------------------------------------------------- |
+| `supported`  | `boolean`        | `window.toolManager` exists in this environment.                                                     |
+| `registered` | `boolean`        | The tool is currently registered with the browser.                                                   |
+| `error`      | `Error \| null`  | Registration error, e.g. `InvalidStateError` (duplicate/invalid name), `SecurityError` (invalid origin), or `TypeError` (invalid schema). |
 
-**`execute` parameters & return values**:
+**`execute` parameters, return values, and errors**:
 
 `execute` receives `(args, { signal })`, where `signal` is an [`AbortSignal`](https://developer.mozilla.org/en-US/docs/Web/API/AbortSignal) provided by the browser/agent to handle cancellation if the call is aborted or timed out.
 
-When `outputSchema` is set, the return value (after `formatOutput`, if provided) is passed through untouched to the browser so it matches the declared schema. For recoverable errors in `outputSchema` tools, return a schema-matching payload (such as `{ error: "..." }` allowed via `anyOf`) rather than throwing.
+Return values (after `formatOutput`, if provided) are passed through untouched to the browser — matching the declared `outputSchema` for natural-language tools, or structured-cloned for document-to-document tools.
 
-When `outputSchema` is omitted, return values are normalized:
+Errors and cancellation:
 
-- a **string** → `{ content: [{ type: "text", text }] }`
-- **`undefined`/`null`** (no return) → `{ content: [] }` (success, no payload)
-- a value that is **already** `{ content: [...] }` → passed through untouched
-- anything else (object/array/number) → JSON-serialized into a text block
-
-Errors and cancellation (always applies):
-
-- a **thrown value** — Error or not (`throw "not signed in"`, `throw { code: 403 }` both count) — or a **returned `Error`**: calls `onError`, then returns `{ content: [{ type: "text", text }], isError: true }` when `outputSchema` is omitted, or rethrows so the browser reports an execution failure when `outputSchema` is set
+- a **thrown value** — `Error` or not — or a **returned `Error`**: calls `onError` and rethrows so the browser rejects `Tool.execute()` with a [`ToolExecutionError`](https://webmachinelearning.github.io/webmcp/#toolexecutionerror) carrying the error message and cause
 - a throw or rejection **after `signal` aborts** → rethrown as is, without `onError`: a cancelled call is not a tool error
 
 **Tool readiness (`pending`)**:
 
-Where the browser supports `document.modelContext.waitForToolsUntil()`, the hook uses it to tell the browser when the page's tools aren't ready yet, so the agent doesn't act on an incomplete set:
+The hook uses `window.toolManager.waitForToolsUntil()` to tell the browser when the page's tools aren't ready yet, so the agent doesn't act on an incomplete set:
 
 - each registration counts as "not ready" until `registerTool()` settles (automatic)
 - while `pending` is `true`, the hook keeps tools "not ready", e.g. while the page is still loading. Releases when `pending` turns `false` or the component unmounts. The browser also gives up waiting after its own timeout.
 
 ```jsx
 const { isLoading } = useCatalog();
-useWebMCP({
-  name: "search-products",
-  description: "Search the product catalog",
-  pending: isLoading,
-  execute: ({ query }) => searchProducts(query),
-});
+useWebMCP(
+  {
+    name: "search-products",
+    naturalLanguageProperties: {
+      description: "Search the product catalog",
+      inputSchema: {
+        type: "object",
+        properties: { query: { type: "string" } },
+        required: ["query"],
+      },
+      outputSchema: {
+        type: "object",
+        properties: { items: { type: "array" } },
+        required: ["items"],
+      },
+    },
+    execute: ({ query }) => searchProducts(query),
+  },
+  { pending: isLoading }
+);
 ```
 
-Where `waitForToolsUntil` isn't available, this does nothing. Its exceptions are ignored, since readiness is only a hint.
+Exceptions from `waitForToolsUntil` (e.g. `InvalidStateError` when the document is not fully active) are ignored, since readiness is only a hint.
 
 ---
 
 ## Tests
 
-[`useWebMCP.test.jsx`](./useWebMCP.test.jsx) (vitest + jsdom + `@testing-library/react`, 50 tests) covers the registration lifecycle (mount/unmount, StrictMode, `enabled`, late injection, registration errors), re-registration identity (execute changes don't churn, content-equal schemas don't churn, name changes do), tool readiness (`waitForToolsUntil` for registrations and `pending`, feature detection, ignored exceptions), options and cancellation signals (`execute(args, { signal })`), and the full result/error normalization matrix including `outputSchema` pass-through, thrown non-Errors, and returned `Error`s.
+[`useWebMCP.test.jsx`](./useWebMCP.test.jsx) (vitest + jsdom + `@testing-library/react`) covers registration lifecycle, re-registration identity, tool readiness (`waitForToolsUntil`), return pass-through, error handling, and cancellation signals; [`useWebMCP.test-d.ts`](./useWebMCP.test-d.ts) checks schema-based TypeScript inference and option types.
 
 Run with `npm install && npm test`.
