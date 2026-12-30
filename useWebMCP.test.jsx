@@ -25,11 +25,11 @@ function domException(message, name) {
 }
 
 // Track calls separately so the spy does not consume rejected promises.
-function installFakeModelContext() {
+function installFakeToolManager() {
   const tools = new Map();
   const registerTool = vi.fn();
-  function fakeRegisterTool(tool, options = {}) {
-    registerTool(tool, options);
+  function fakeRegisterTool(tool) {
+    registerTool(tool);
     if (tools.has(tool.name)) {
       return Promise.reject(
         domException(`Duplicate tool name: ${tool.name}`, "InvalidStateError")
@@ -37,37 +37,59 @@ function installFakeModelContext() {
     }
     tools.set(tool.name, tool);
     return new Promise((resolve, reject) => {
-      if (options.signal) {
-        options.signal.addEventListener("abort", () => {
+      if (tool.signal) {
+        tool.signal.addEventListener("abort", () => {
           if (tools.get(tool.name) === tool) tools.delete(tool.name);
-          reject(options.signal.reason);
+          reject(tool.signal.reason);
         });
       }
       setTimeout(resolve, 0);
     });
   }
-  document.modelContext = { registerTool: fakeRegisterTool };
+  window.toolManager = {
+    registerTool: fakeRegisterTool,
+    waitForToolsUntil: vi.fn(),
+  };
   return { tools, registerTool };
 }
 
-const baseOptions = {
+const baseTool = {
   name: "add-todo",
-  description: "Add a todo",
-  inputSchema: { type: "object", properties: { text: { type: "string" } } },
+  naturalLanguageProperties: {
+    description: "Add a todo",
+    inputSchema: { type: "object", properties: { text: { type: "string" } } },
+    outputSchema: { type: "object", properties: { id: { type: "string" } } },
+  },
 };
 
+function renderTool(toolOverrides = {}, hookOptions, renderOptions) {
+  return renderHook(
+    ({ tool, options }) =>
+      useWebMCP({ ...baseTool, execute: () => ({ id: "1" }), ...tool }, options),
+    { initialProps: { tool: toolOverrides, options: hookOptions }, ...renderOptions }
+  );
+}
+
+function callTool(tools, name, args = {}, signal = new AbortController().signal) {
+  return tools.get(name).execute(args, { signal });
+}
+
+async function executeWith(toolOverrides, hookOptions, args = {}) {
+  const { tools } = installFakeToolManager();
+  renderTool(toolOverrides, hookOptions);
+  return callTool(tools, "add-todo", args);
+}
+
 afterEach(() => {
-  delete document.modelContext;
+  delete window.toolManager;
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
 describe("registration lifecycle", () => {
   it("registers on mount and unregisters (via abort) on unmount", async () => {
-    const { tools, registerTool } = installFakeModelContext();
-    const { result, unmount } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
-    );
+    const { tools, registerTool } = installFakeToolManager();
+    const { result, unmount } = renderTool();
 
     expect(result.current.registered).toBe(false);
     await waitFor(() => expect(result.current.registered).toBe(true));
@@ -79,49 +101,75 @@ describe("registration lifecycle", () => {
     expect(registerTool).toHaveBeenCalledTimes(1);
     const [tool] = registerTool.mock.calls[0];
     expect(tool.name).toBe("add-todo");
-    expect(tool.description).toBe("Add a todo");
-    expect(tool.inputSchema).toEqual(baseOptions.inputSchema);
+    expect(tool.naturalLanguageProperties).toEqual(
+      baseTool.naturalLanguageProperties
+    );
+    expect(tool.signal).toBeInstanceOf(AbortSignal);
+    expect(tool.signal.aborted).toBe(false);
 
     unmount();
+    expect(tool.signal.aborted).toBe(true);
     expect(tools.size).toBe(0);
   });
 
-  it("passes outputSchema through to registerTool", () => {
-    const { registerTool } = installFakeModelContext();
-    const outputSchema = {
-      type: "object",
-      properties: { id: { type: "string" } },
-      required: ["id"],
-    };
-    renderHook(() =>
-      useWebMCP({ ...baseOptions, outputSchema, execute: () => "ok" })
-    );
-
-    expect(registerTool).toHaveBeenCalledTimes(1);
-    const [tool] = registerTool.mock.calls[0];
-    expect(tool.outputSchema).toEqual(outputSchema);
-  });
-
-  it("passes annotations through to registerTool", () => {
-    const { registerTool } = installFakeModelContext();
-    const annotations = {
-      readOnlyHint: true,
-      untrustedContentHint: false,
-      consequentialHint: false,
-    };
-    renderHook(() =>
-      useWebMCP({ ...baseOptions, annotations, execute: () => "ok" })
-    );
-
-    expect(registerTool).toHaveBeenCalledTimes(1);
-    const [tool] = registerTool.mock.calls[0];
-    expect(tool.annotations).toEqual(annotations);
-  });
-
-  it("reports supported: false when document.modelContext is absent", () => {
+  it("registers a tool without naturalLanguageProperties", async () => {
+    const { tools, registerTool } = installFakeToolManager();
     const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
+      useWebMCP({ name: "internal-tool", execute: () => "ok" })
     );
+
+    await waitFor(() => expect(result.current.registered).toBe(true));
+    const [tool] = registerTool.mock.calls[0];
+    expect(tool.name).toBe("internal-tool");
+    expect(tool.naturalLanguageProperties).toBeUndefined();
+    expect(await callTool(tools, "internal-tool")).toBe("ok");
+  });
+
+  it("passes title and annotations inside naturalLanguageProperties to registerTool", () => {
+    const { registerTool } = installFakeToolManager();
+    const naturalLanguageProperties = {
+      title: "Add Todo",
+      description: "Add a todo",
+      inputSchema: { type: "object", properties: { text: { type: "string" } } },
+      outputSchema: { type: "object", properties: { id: { type: "string" } } },
+      annotations: {
+        effectHint: "modifies",
+        outputTrustHint: "trusted",
+        audienceHint: "user",
+      },
+    };
+    renderTool({ naturalLanguageProperties });
+
+    expect(registerTool).toHaveBeenCalledTimes(1);
+    const [tool] = registerTool.mock.calls[0];
+    expect(tool.naturalLanguageProperties).toEqual(naturalLanguageProperties);
+  });
+
+  it("passes exposedToOrigins and composedUnderAncestorOrigins through to registerTool", () => {
+    const { registerTool } = installFakeToolManager();
+    const exposedToOrigins = ["https://app.example.com"];
+    const composedUnderAncestorOrigins = ["*"];
+    renderTool({ exposedToOrigins, composedUnderAncestorOrigins });
+
+    expect(registerTool).toHaveBeenCalledTimes(1);
+    const [tool] = registerTool.mock.calls[0];
+    expect(tool.exposedToOrigins).toEqual(exposedToOrigins);
+    expect(tool.composedUnderAncestorOrigins).toEqual(
+      composedUnderAncestorOrigins
+    );
+  });
+
+  it("leaves optional origin arrays undefined when not provided", () => {
+    const { registerTool } = installFakeToolManager();
+    renderTool();
+
+    const [tool] = registerTool.mock.calls[0];
+    expect(tool.exposedToOrigins).toBeUndefined();
+    expect(tool.composedUnderAncestorOrigins).toBeUndefined();
+  });
+
+  it("reports supported: false when window.toolManager is absent", () => {
+    const { result } = renderTool();
     expect(result.current).toEqual({
       supported: false,
       registered: false,
@@ -129,28 +177,14 @@ describe("registration lifecycle", () => {
     });
   });
 
-  it("registers exactly one live tool under StrictMode", async () => {
-    const { tools, registerTool } = installFakeModelContext();
-    const { result } = renderHook(
-      () => useWebMCP({ ...baseOptions, execute: () => "ok" }),
-      { wrapper: React.StrictMode }
-    );
+  it("registers one live tool under StrictMode without reporting the first abort", async () => {
+    const { tools, registerTool } = installFakeToolManager();
+    const { result } = renderTool({}, undefined, { wrapper: React.StrictMode });
 
     // StrictMode mounts twice; the first registration must have been aborted.
     expect(registerTool).toHaveBeenCalledTimes(2);
     expect(tools.size).toBe(1);
     await waitFor(() => expect(result.current.registered).toBe(true));
-  });
-
-  it("does not report the abort of a registration cleaned up before it settles", async () => {
-    const { tools } = installFakeModelContext();
-    const { result } = renderHook(
-      () => useWebMCP({ ...baseOptions, execute: () => "ok" }),
-      { wrapper: React.StrictMode }
-    );
-
-    await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
-    expect(tools.size).toBe(1);
     expect(result.current).toEqual({
       supported: true,
       registered: true,
@@ -159,13 +193,15 @@ describe("registration lifecycle", () => {
   });
 
   it("surfaces a rejected registration through error", async () => {
-    const rejection = domException("Disallowed by policy", "NotAllowedError");
-    document.modelContext = {
-      registerTool: () => Promise.reject(rejection),
-    };
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
+    const rejection = domException(
+      "Origin is not potentially trustworthy",
+      "SecurityError"
     );
+    window.toolManager = {
+      registerTool: () => Promise.reject(rejection),
+      waitForToolsUntil: vi.fn(),
+    };
+    const { result } = renderTool();
 
     await waitFor(() => expect(result.current.error).toBe(rejection));
     expect(result.current.supported).toBe(true);
@@ -173,60 +209,42 @@ describe("registration lifecycle", () => {
   });
 
   it("surfaces a duplicate tool name as an error, keeping the first tool", async () => {
-    const { tools } = installFakeModelContext();
-    const first = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "first" })
-    );
-    const second = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "second" })
-    );
+    const { tools } = installFakeToolManager();
+    const first = renderTool({ execute: () => ({ id: "first" }) });
+    const second = renderTool({ execute: () => ({ id: "second" }) });
 
     await waitFor(() =>
       expect(second.result.current.error?.name).toBe("InvalidStateError")
     );
     expect(second.result.current.registered).toBe(false);
     await waitFor(() => expect(first.result.current.registered).toBe(true));
-    expect(await tools.get("add-todo").execute({})).toEqual({
-      content: [{ type: "text", text: "first" }],
-    });
+    expect(await callTool(tools, "add-todo")).toEqual({ id: "first" });
   });
 
   it("ignores a previous registration's rejection after re-registering", async () => {
-    let rejectFirst;
-    document.modelContext = {
-      registerTool: vi.fn()
-        .mockImplementationOnce(() => new Promise((resolve, reject) => {
-          rejectFirst = reject;
-        }))
-        .mockResolvedValue(undefined),
+    const first = Promise.withResolvers();
+    window.toolManager = {
+      registerTool: vi
+        .fn()
+        .mockReturnValueOnce(first.promise)
+        .mockResolvedValue(),
+      waitForToolsUntil: vi.fn(),
     };
-    const { result, rerender } = renderHook(
-      ({ name }) => useWebMCP({ ...baseOptions, name, execute: () => "ok" }),
-      { initialProps: { name: "first" } }
-    );
+    const { result, rerender } = renderTool({ name: "first" });
 
-    rerender({ name: "second" });
-    await act(async () => rejectFirst(new Error("old registration")));
+    rerender({ tool: { name: "second" } });
+    await act(async () => first.reject(new Error("old registration")));
 
-    expect(result.current).toEqual({ supported: true, registered: true, error: null });
-  });
-
-  it("supports registerTool implementations that return nothing", async () => {
-    document.modelContext = { registerTool: () => {} };
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
-    );
-
-    await act(async () => {});
-    expect(result.current).toEqual({ supported: true, registered: true, error: null });
+    expect(result.current).toEqual({
+      supported: true,
+      registered: true,
+      error: null,
+    });
   });
 
   it("honors the enabled flag, registering only while true", async () => {
-    const { tools } = installFakeModelContext();
-    const { result, rerender } = renderHook(
-      ({ enabled }) => useWebMCP({ ...baseOptions, enabled, execute: () => "ok" }),
-      { initialProps: { enabled: false } }
-    );
+    const { tools } = installFakeToolManager();
+    const { result, rerender } = renderTool({}, { enabled: false });
 
     expect(result.current).toEqual({
       supported: true,
@@ -235,23 +253,21 @@ describe("registration lifecycle", () => {
     });
     expect(tools.size).toBe(0);
 
-    rerender({ enabled: true });
+    rerender({ options: { enabled: true } });
     await waitFor(() => expect(result.current.registered).toBe(true));
     expect(tools.size).toBe(1);
 
-    rerender({ enabled: false });
+    rerender({ options: { enabled: false } });
     expect(result.current.registered).toBe(false);
     expect(tools.size).toBe(0);
   });
 
-  it("detects document.modelContext injected after mount", async () => {
+  it("detects window.toolManager injected after mount", async () => {
     vi.useFakeTimers();
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
-    );
+    const { result } = renderTool();
     expect(result.current.supported).toBe(false);
 
-    installFakeModelContext();
+    installFakeToolManager();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
@@ -268,128 +284,127 @@ describe("registration lifecycle", () => {
 
   it("stops probing for a late-injected API after 10 seconds", () => {
     vi.useFakeTimers();
-    const setIntervalSpy = vi.spyOn(globalThis, "clearInterval");
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
-    );
+    const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+    const { result } = renderTool();
 
     act(() => {
       vi.advanceTimersByTime(11_000);
     });
     expect(result.current.supported).toBe(false);
-    expect(setIntervalSpy).toHaveBeenCalled();
+    expect(clearIntervalSpy).toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
   });
 
   it("surfaces a registration error, wrapping non-Error throws", () => {
-    document.modelContext = {
+    window.toolManager = {
       registerTool: () => {
-        throw "NotAllowedError-ish string";
+        throw "InvalidStateError-ish string";
       },
+      waitForToolsUntil: vi.fn(),
     };
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
-    );
+    const { result } = renderTool();
 
     expect(result.current.supported).toBe(true);
     expect(result.current.registered).toBe(false);
     expect(result.current.error).toBeInstanceOf(Error);
-    expect(result.current.error.message).toContain("NotAllowedError-ish");
+    expect(result.current.error.message).toContain("InvalidStateError-ish");
   });
 });
 
 describe("re-registration identity", () => {
   it("does not re-register when only the execute closure changes, but calls the latest one", async () => {
-    const { tools, registerTool } = installFakeModelContext();
-    const { rerender } = renderHook(
-      ({ execute }) => useWebMCP({ ...baseOptions, execute }),
-      { initialProps: { execute: () => "first" } }
-    );
+    const { tools, registerTool } = installFakeToolManager();
+    const { rerender } = renderTool({ execute: () => ({ id: "first" }) });
 
-    rerender({ execute: () => "second" });
+    rerender({ tool: { execute: () => ({ id: "second" }) } });
     expect(registerTool).toHaveBeenCalledTimes(1);
 
-    const response = await tools.get("add-todo").execute({});
-    expect(response).toEqual({ content: [{ type: "text", text: "second" }] });
+    const response = await callTool(tools, "add-todo");
+    expect(response).toEqual({ id: "second" });
   });
 
-  it("does not re-register for a new inputSchema object with identical content", () => {
-    const { registerTool } = installFakeModelContext();
-    const schema = () => ({
-      type: "object",
-      properties: { text: { type: "string" } },
+  it("does not re-register for a new naturalLanguageProperties object with identical content", () => {
+    const { registerTool } = installFakeToolManager();
+    const makeProps = () => ({
+      title: "Add Todo",
+      description: "Add a todo",
+      inputSchema: { type: "object", properties: { text: { type: "string" } } },
+      outputSchema: { type: "object", properties: { id: { type: "string" } } },
+      annotations: { effectHint: "modifies" },
     });
-    const { rerender } = renderHook(
-      ({ inputSchema }) =>
-        useWebMCP({ ...baseOptions, inputSchema, execute: () => "ok" }),
-      { initialProps: { inputSchema: schema() } }
-    );
-
-    rerender({ inputSchema: schema() });
-    expect(registerTool).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not re-register for a new outputSchema object with identical content", () => {
-    const { registerTool } = installFakeModelContext();
-    const schema = () => ({
-      type: "object",
-      properties: { id: { type: "string" } },
+    const { rerender } = renderTool({
+      naturalLanguageProperties: makeProps(),
     });
-    const { rerender } = renderHook(
-      ({ outputSchema }) =>
-        useWebMCP({ ...baseOptions, outputSchema, execute: () => "ok" }),
-      { initialProps: { outputSchema: schema() } }
-    );
 
-    rerender({ outputSchema: schema() });
+    rerender({ tool: { naturalLanguageProperties: makeProps() } });
     expect(registerTool).toHaveBeenCalledTimes(1);
   });
 
-  it("re-registers when outputSchema changes", () => {
-    const { registerTool } = installFakeModelContext();
-    const { rerender } = renderHook(
-      ({ outputSchema }) =>
-        useWebMCP({ ...baseOptions, outputSchema, execute: () => "ok" }),
-      { initialProps: { outputSchema: { type: "object" } } }
-    );
+  it("re-registers when naturalLanguageProperties changes", () => {
+    const { registerTool } = installFakeToolManager();
+    const { rerender } = renderTool({
+      naturalLanguageProperties: {
+        ...baseTool.naturalLanguageProperties,
+        annotations: { effectHint: "none" },
+      },
+    });
 
-    rerender({ outputSchema: { type: "string" } });
+    rerender({
+      tool: {
+        naturalLanguageProperties: {
+          ...baseTool.naturalLanguageProperties,
+          annotations: { effectHint: "consequential" },
+        },
+      },
+    });
     expect(registerTool).toHaveBeenCalledTimes(2);
   });
 
-  it("does not re-register for a new annotations object with identical content", () => {
-    const { registerTool } = installFakeModelContext();
-    const annots = () => ({ readOnlyHint: true });
-    const { rerender } = renderHook(
-      ({ annotations }) =>
-        useWebMCP({ ...baseOptions, annotations, execute: () => "ok" }),
-      { initialProps: { annotations: annots() } }
-    );
+  it("does not re-register for new origin arrays with identical content", () => {
+    const { registerTool } = installFakeToolManager();
+    const { rerender } = renderTool({
+      exposedToOrigins: ["https://a.example"],
+      composedUnderAncestorOrigins: ["https://parent.example"],
+    });
 
-    rerender({ annotations: annots() });
+    rerender({
+      tool: {
+        exposedToOrigins: ["https://a.example"],
+        composedUnderAncestorOrigins: ["https://parent.example"],
+      },
+    });
     expect(registerTool).toHaveBeenCalledTimes(1);
   });
 
-  it("re-registers when annotations change", () => {
-    const { registerTool } = installFakeModelContext();
-    const { rerender } = renderHook(
-      ({ annotations }) =>
-        useWebMCP({ ...baseOptions, annotations, execute: () => "ok" }),
-      { initialProps: { annotations: { readOnlyHint: true } } }
-    );
+  it("re-registers when exposedToOrigins or composedUnderAncestorOrigins changes", () => {
+    const { registerTool } = installFakeToolManager();
+    const { rerender } = renderTool({
+      exposedToOrigins: ["https://a.example"],
+      composedUnderAncestorOrigins: [],
+    });
 
-    rerender({ annotations: { readOnlyHint: false } });
+    rerender({
+      tool: {
+        exposedToOrigins: ["https://b.example"],
+        composedUnderAncestorOrigins: [],
+      },
+    });
     expect(registerTool).toHaveBeenCalledTimes(2);
+
+    rerender({
+      tool: {
+        exposedToOrigins: ["https://b.example"],
+        composedUnderAncestorOrigins: ["*"],
+      },
+    });
+    expect(registerTool).toHaveBeenCalledTimes(3);
   });
 
-  it("re-registers when the tool's discoverable identity changes", () => {
-    const { tools, registerTool } = installFakeModelContext();
-    const { rerender } = renderHook(
-      ({ name }) => useWebMCP({ ...baseOptions, name, execute: () => "ok" }),
-      { initialProps: { name: "add-todo" } }
-    );
+  it("re-registers when the tool's name changes", () => {
+    const { tools, registerTool } = installFakeToolManager();
+    const { rerender } = renderTool({ name: "add-todo" });
 
-    rerender({ name: "add-item" });
+    rerender({ tool: { name: "add-item" } });
     expect(registerTool).toHaveBeenCalledTimes(2);
     expect(tools.has("add-todo")).toBe(false);
     expect(tools.has("add-item")).toBe(true);
@@ -400,24 +415,21 @@ describe("tool readiness (waitForToolsUntil)", () => {
   // Tracks each readiness promise passed to waitForToolsUntil and whether it
   // has settled, mirroring the spec's pending tool readiness promises.
   function installReadinessTracking() {
-    const fake = installFakeModelContext();
+    const fake = installFakeToolManager();
     const promises = [];
-    const settled = new Set();
-    document.modelContext.waitForToolsUntil = vi.fn((promise) => {
+    let pending = 0;
+    window.toolManager.waitForToolsUntil = vi.fn((promise) => {
       promises.push(promise);
-      const done = () => settled.add(promise);
+      pending++;
+      const done = () => pending--;
       promise.then(done, done);
     });
-    const pendingCount = () =>
-      promises.filter((promise) => !settled.has(promise)).length;
-    return { ...fake, promises, pendingCount };
+    return { ...fake, promises, pendingCount: () => pending };
   }
 
   it("signals each registration until it settles", async () => {
     const { promises, pendingCount } = installReadinessTracking();
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, execute: () => "ok" })
-    );
+    const { result } = renderTool();
 
     expect(promises).toHaveLength(1);
     expect(pendingCount()).toBe(1);
@@ -427,33 +439,26 @@ describe("tool readiness (waitForToolsUntil)", () => {
 
   it("holds readiness open while pending, settling when it turns false", async () => {
     const { pendingCount } = installReadinessTracking();
-    const { result, rerender } = renderHook(
-      ({ pending }) =>
-        useWebMCP({ ...baseOptions, enabled: !pending, pending, execute: () => "ok" }),
-      { initialProps: { pending: true } }
-    );
+    const { result, rerender } = renderTool({}, { enabled: false, pending: true });
 
     await act(async () => {});
     expect(result.current.registered).toBe(false);
     expect(pendingCount()).toBe(1);
 
-    rerender({ pending: false });
+    rerender({ options: { enabled: true, pending: false } });
     await waitFor(() => expect(result.current.registered).toBe(true));
     expect(pendingCount()).toBe(0);
   });
 
   it("keeps holding readiness while pending after the tool registered", async () => {
     const { promises, pendingCount } = installReadinessTracking();
-    const { result, rerender } = renderHook(
-      ({ pending }) => useWebMCP({ ...baseOptions, pending, execute: () => "ok" }),
-      { initialProps: { pending: true } }
-    );
+    const { result, rerender } = renderTool({}, { pending: true });
 
     expect(promises).toHaveLength(2);
     await waitFor(() => expect(result.current.registered).toBe(true));
     expect(pendingCount()).toBe(1);
 
-    rerender({ pending: false });
+    rerender({ options: { pending: false } });
     await act(async () => {});
     expect(pendingCount()).toBe(0);
     expect(result.current.registered).toBe(true);
@@ -461,9 +466,7 @@ describe("tool readiness (waitForToolsUntil)", () => {
 
   it("settles a pending readiness promise on unmount", async () => {
     const { pendingCount } = installReadinessTracking();
-    const { unmount } = renderHook(() =>
-      useWebMCP({ ...baseOptions, enabled: false, pending: true, execute: () => "ok" })
-    );
+    const { unmount } = renderTool({}, { enabled: false, pending: true });
 
     expect(pendingCount()).toBe(1);
     unmount();
@@ -471,279 +474,158 @@ describe("tool readiness (waitForToolsUntil)", () => {
     expect(pendingCount()).toBe(0);
   });
 
-  it("registers normally when waitForToolsUntil is not implemented", async () => {
-    installFakeModelContext();
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, pending: true, execute: () => "ok" })
-    );
-
-    await waitFor(() => expect(result.current.registered).toBe(true));
-  });
-
   it("ignores waitForToolsUntil throwing, without surfacing an error", async () => {
-    installFakeModelContext();
-    document.modelContext.waitForToolsUntil = () => {
+    installFakeToolManager();
+    window.toolManager.waitForToolsUntil = () => {
       throw domException("Document is not fully active", "InvalidStateError");
     };
-    const { result } = renderHook(() =>
-      useWebMCP({ ...baseOptions, pending: true, execute: () => "ok" })
-    );
+    const { result } = renderTool({}, { pending: true });
 
     await waitFor(() =>
-      expect(result.current).toEqual({ supported: true, registered: true, error: null })
+      expect(result.current).toEqual({
+        supported: true,
+        registered: true,
+        error: null,
+      })
     );
   });
 });
 
-describe("result normalization", () => {
-  async function executeWith(hookOptions, args = {}) {
-    const { tools } = installFakeModelContext();
-    renderHook(() => useWebMCP({ ...baseOptions, ...hookOptions }));
-    return tools.get("add-todo").execute(args);
-  }
-
-  it("wraps a returned string in a text content block", async () => {
-    const response = await executeWith({ execute: () => "Added!" });
-    expect(response).toEqual({ content: [{ type: "text", text: "Added!" }] });
+describe("execute return values and formatOutput", () => {
+  it("passes through plain objects untouched", async () => {
+    const payload = { id: "7", text: "Buy milk" };
+    const response = await executeWith({ execute: () => payload });
+    expect(response).toBe(payload);
   });
 
-  it("treats undefined/null returns as an empty successful result", async () => {
-    expect(await executeWith({ execute: () => { } })).toEqual({ content: [] });
-    expect(await executeWith({ execute: () => null })).toEqual({ content: [] });
+  it("passes through primitives, arrays, and null/undefined untouched", async () => {
+    expect(await executeWith({ execute: () => "blue" })).toBe("blue");
+    expect(await executeWith({ execute: () => 42 })).toBe(42);
+    expect(await executeWith({ execute: () => [1, 2] })).toEqual([1, 2]);
+    expect(await executeWith({ execute: () => null })).toBeNull();
+    expect(await executeWith({ execute: () => {} })).toBeUndefined();
   });
 
-  it("passes through an already well-formed MCP result untouched", async () => {
-    const canonical = { content: [{ type: "text", text: "hi" }], isError: false };
-    const response = await executeWith({ execute: () => canonical });
-    expect(response).toBe(canonical);
+  it("passes through structured-cloneable values untouched for non-NL tools", async () => {
+    const { tools } = installFakeToolManager();
+    const map = new Map([["a", 1]]);
+    renderHook(() => useWebMCP({ name: "get-map", execute: () => map }));
+    expect(await callTool(tools, "get-map")).toBe(map);
   });
 
-  it("JSON-serializes objects and numbers into a text block", async () => {
-    expect(await executeWith({ execute: () => ({ id: 7 }) })).toEqual({
-      content: [{ type: "text", text: '{"id":7}' }],
-    });
-    expect(await executeWith({ execute: () => 42 })).toEqual({
-      content: [{ type: "text", text: "42" }],
-    });
-  });
-
-  it("applies formatOutput before normalization", async () => {
+  it("applies formatOutput and passes the shaped value through untouched", async () => {
     const response = await executeWith(
+      { execute: () => ({ raw: "blue" }) },
       {
-        execute: () => ({ id: 7 }),
-        formatOutput: (result, args) => `#${result.id} for ${args.who}`,
+        formatOutput: (result, args) => ({
+          ink: result.raw,
+          who: args.who,
+        }),
       },
       { who: "sarah" }
     );
-    expect(response).toEqual({
-      content: [{ type: "text", text: "#7 for sarah" }],
-    });
+    expect(response).toEqual({ ink: "blue", who: "sarah" });
   });
 
-  describe("with outputSchema", () => {
-    const outputSchema = {
-      type: "object",
-      properties: { flights: { type: "array" } },
-      required: ["flights"],
-    };
-
-    it("passes through plain objects untouched when outputSchema is set", async () => {
-      const payload = { flights: [] };
-      const response = await executeWith({
-        outputSchema,
-        execute: () => payload,
-      });
-      expect(response).toBe(payload);
-    });
-
-    it("passes through primitives, arrays, and null/undefined untouched when outputSchema is set", async () => {
-      expect(
-        await executeWith({ outputSchema: { type: "string" }, execute: () => "blue" })
-      ).toBe("blue");
-      expect(
-        await executeWith({ outputSchema: { type: "number" }, execute: () => 42 })
-      ).toBe(42);
-      expect(
-        await executeWith({ outputSchema: { type: "array" }, execute: () => [1, 2] })
-      ).toEqual([1, 2]);
-      expect(
-        await executeWith({ outputSchema: { type: "null" }, execute: () => null })
-      ).toBeNull();
-      expect(
-        await executeWith({ outputSchema: {}, execute: () => {} })
-      ).toBeUndefined();
-    });
-
-    it("applies formatOutput and passes the result through untouched when outputSchema is set", async () => {
-      const response = await executeWith(
-        {
-          outputSchema: {
-            type: "object",
-            properties: { ink: { type: "string" } },
-            required: ["ink"],
-          },
-          execute: () => ({ raw: "blue" }),
-          formatOutput: (result) => ({ ink: result.raw }),
-        }
-      );
-      expect(response).toEqual({ ink: "blue" });
-    });
-
-    it("passes through structured error payloads untouched without calling onError", async () => {
-      const onError = vi.fn();
-      const payload = { error: "Pass departure and arrival airport codes." };
-      const response = await executeWith({
-        outputSchema: {
-          anyOf: [
-            outputSchema,
-            { type: "object", properties: { error: { type: "string" } }, required: ["error"] },
-          ],
-        },
-        execute: () => payload,
-        onError,
-      });
-      expect(response).toBe(payload);
-      expect(onError).not.toHaveBeenCalled();
-    });
-
-    it("calls onError and rethrows thrown or returned Errors when outputSchema is set", async () => {
-      const onError = vi.fn();
-      const boom = new Error("unexpected failure");
-      await expect(
-        executeWith({
-          outputSchema,
-          execute: () => {
-            throw boom;
-          },
-          onError,
-        })
-      ).rejects.toBe(boom);
-      expect(onError).toHaveBeenCalledWith(boom);
-
-      const returnedError = new Error("returned failure");
-      await expect(
-        executeWith({
-          outputSchema,
-          execute: () => returnedError,
-          onError,
-        })
-      ).rejects.toBe(returnedError);
-      expect(onError).toHaveBeenCalledWith(returnedError);
-    });
+  it("passes through structured error payloads untouched without calling onError", async () => {
+    const onError = vi.fn();
+    const payload = { error: "Pass departure and arrival airport codes." };
+    const response = await executeWith({ execute: () => payload }, { onError });
+    expect(response).toBe(payload);
+    expect(onError).not.toHaveBeenCalled();
   });
 });
 
-describe("error normalization", () => {
-  async function executeWith(hookOptions, args = {}) {
-    const { tools } = installFakeModelContext();
-    renderHook(() => useWebMCP({ ...baseOptions, ...hookOptions }));
-    return tools.get("add-todo").execute(args);
-  }
-
-  it("turns a thrown Error into an isError result and calls onError", async () => {
+describe("execute error handling", () => {
+  it("calls onError and rethrows a thrown Error", async () => {
     const onError = vi.fn();
     const boom = new Error("nope");
-    const response = await executeWith({
-      execute: () => {
-        throw boom;
-      },
-      onError,
-    });
-    expect(response).toEqual({
-      content: [{ type: "text", text: "nope" }],
-      isError: true,
-    });
+    await expect(
+      executeWith(
+        {
+          execute: () => {
+            throw boom;
+          },
+        },
+        { onError }
+      )
+    ).rejects.toBe(boom);
     expect(onError).toHaveBeenCalledWith(boom);
   });
 
-  it("marks a thrown non-Error string as isError, not success", async () => {
-    const response = await executeWith({
-      execute: () => {
-        throw "not signed in";
-      },
-    });
-    expect(response).toEqual({
-      content: [{ type: "text", text: "not signed in" }],
-      isError: true,
-    });
+  it("calls onError and rethrows a thrown non-Error value", async () => {
+    const onError = vi.fn();
+    await expect(
+      executeWith(
+        {
+          execute: () => {
+            throw "not signed in";
+          },
+        },
+        { onError }
+      )
+    ).rejects.toBe("not signed in");
+    expect(onError).toHaveBeenCalledWith("not signed in");
+
+    const plain = { code: 403 };
+    await expect(
+      executeWith(
+        {
+          execute: () => {
+            throw plain;
+          },
+        },
+        { onError }
+      )
+    ).rejects.toBe(plain);
+    expect(onError).toHaveBeenCalledWith(plain);
   });
 
-  it("marks a thrown plain object as isError with its JSON as text", async () => {
-    const response = await executeWith({
-      execute: () => {
-        throw { code: 403 };
-      },
-    });
-    expect(response).toEqual({
-      content: [{ type: "text", text: '{"code":403}' }],
-      isError: true,
-    });
-  });
-
-  it("treats a returned Error like a thrown one: isError and onError", async () => {
+  it("treats a returned Error like a thrown one: calls onError and rejects", async () => {
     const onError = vi.fn();
     const boom = new Error("returned, not thrown");
-    const response = await executeWith({ execute: () => boom, onError });
-    expect(response).toEqual({
-      content: [{ type: "text", text: "returned, not thrown" }],
-      isError: true,
-    });
+    await expect(
+      executeWith({ execute: () => boom }, { onError })
+    ).rejects.toBe(boom);
     expect(onError).toHaveBeenCalledWith(boom);
   });
 
-  it("turns a rejected async execute into an isError result", async () => {
-    const response = await executeWith({
-      execute: async () => Promise.reject(new Error("async nope")),
-    });
-    expect(response).toEqual({
-      content: [{ type: "text", text: "async nope" }],
-      isError: true,
-    });
-  });
-
-  it("reports an unserializable (circular) return as an error, not a crash", async () => {
-    const circular = {};
-    circular.self = circular;
-    const response = await executeWith({ execute: () => circular });
-    expect(response.isError).toBe(true);
-    expect(response.content[0].text).toMatch(/circular/i);
+  it("calls onError and rethrows a rejected async execute", async () => {
+    const onError = vi.fn();
+    const boom = new Error("async nope");
+    await expect(
+      executeWith(
+        { execute: async () => Promise.reject(boom) },
+        { onError }
+      )
+    ).rejects.toBe(boom);
+    expect(onError).toHaveBeenCalledWith(boom);
   });
 });
 
 describe("execute options and signal", () => {
   it("forwards args and options (including signal) to execute", async () => {
-    const { tools } = installFakeModelContext();
-    const executeSpy = vi.fn((args, options) => `done: ${args.text}`);
-    renderHook(() => useWebMCP({ ...baseOptions, execute: executeSpy }));
+    const { tools } = installFakeToolManager();
+    const executeSpy = vi.fn((args, options) => ({ done: args.text }));
+    renderTool({ execute: executeSpy });
 
     const controller = new AbortController();
-    const response = await tools
-      .get("add-todo")
-      .execute({ text: "buy milk" }, { signal: controller.signal });
+    const response = await callTool(
+      tools,
+      "add-todo",
+      { text: "buy milk" },
+      controller.signal
+    );
 
     expect(executeSpy).toHaveBeenCalledWith(
       { text: "buy milk" },
       { signal: controller.signal }
     );
-    expect(response).toEqual({
-      content: [{ type: "text", text: "done: buy milk" }],
-    });
-  });
-
-  it("works when execute is called without options", async () => {
-    const { tools } = installFakeModelContext();
-    const executeSpy = vi.fn((args) => "ok");
-    renderHook(() => useWebMCP({ ...baseOptions, execute: executeSpy }));
-
-    const response = await tools.get("add-todo").execute({ text: "buy milk" });
-    expect(executeSpy).toHaveBeenCalledWith({ text: "buy milk" }, undefined);
-    expect(response).toEqual({
-      content: [{ type: "text", text: "ok" }],
-    });
+    expect(response).toEqual({ done: "buy milk" });
   });
 
   it("allows execute to react to signal abortion", async () => {
-    const { tools } = installFakeModelContext();
+    const { tools } = installFakeToolManager();
     const controller = new AbortController();
     const onError = vi.fn();
 
@@ -758,11 +640,14 @@ describe("execute options and signal", () => {
       });
     });
 
-    renderHook(() => useWebMCP({ ...baseOptions, execute, onError }));
+    renderTool({ execute }, { onError });
 
-    const promise = tools
-      .get("add-todo")
-      .execute({ text: "buy milk" }, { signal: controller.signal });
+    const promise = callTool(
+      tools,
+      "add-todo",
+      { text: "buy milk" },
+      controller.signal
+    );
 
     controller.abort();
 
@@ -771,7 +656,7 @@ describe("execute options and signal", () => {
   });
 
   it("rejects with AbortError thrown via signal.throwIfAborted(), without onError", async () => {
-    const { tools } = installFakeModelContext();
+    const { tools } = installFakeToolManager();
     const onError = vi.fn();
     const controller = new AbortController();
     controller.abort();
@@ -781,63 +666,59 @@ describe("execute options and signal", () => {
       return "never reached";
     });
 
-    renderHook(() => useWebMCP({ ...baseOptions, execute, onError }));
+    renderTool({ execute }, { onError });
 
     await expect(
-      tools.get("add-todo").execute({}, { signal: controller.signal })
+      callTool(tools, "add-todo", {}, controller.signal)
     ).rejects.toMatchObject({ name: "AbortError" });
     expect(onError).not.toHaveBeenCalled();
   });
 
-  it.each(["Error", "AbortError"])("reports %s while the signal is not aborted", async (name) => {
-    const { tools } = installFakeModelContext();
-    const onError = vi.fn();
-    const controller = new AbortController();
+  it.each(["Error", "AbortError"])(
+    "calls onError and rethrows %s while the signal is not aborted",
+    async (name) => {
+      const { tools } = installFakeToolManager();
+      const onError = vi.fn();
+      const controller = new AbortController();
+      const err = Object.assign(new Error("nope"), { name });
 
-    renderHook(() =>
-      useWebMCP({
-        ...baseOptions,
-        execute: () => {
-          throw Object.assign(new Error("nope"), { name });
+      renderTool(
+        {
+          execute: () => {
+            throw err;
+          },
         },
-        onError,
-      })
-    );
+        { onError }
+      );
 
-    const response = await tools
-      .get("add-todo")
-      .execute({}, { signal: controller.signal });
-
-    expect(response).toEqual({
-      content: [{ type: "text", text: "nope" }],
-      isError: true,
-    });
-    expect(onError).toHaveBeenCalledTimes(1);
-  });
+      await expect(
+        callTool(tools, "add-todo", {}, controller.signal)
+      ).rejects.toBe(err);
+      expect(onError).toHaveBeenCalledWith(err);
+    }
+  );
 
   it("forwards options to the updated execute closure after re-render", async () => {
-    const { tools } = installFakeModelContext();
+    const { tools } = installFakeToolManager();
     const firstExecute = vi.fn(() => "first");
     const secondExecute = vi.fn((args, options) => `second: ${args.text}`);
-    const { rerender } = renderHook(
-      ({ execute }) => useWebMCP({ ...baseOptions, execute }),
-      { initialProps: { execute: firstExecute } }
-    );
+    const { rerender } = renderTool({ execute: firstExecute });
 
-    rerender({ execute: secondExecute });
+    rerender({ tool: { execute: secondExecute } });
 
     const controller = new AbortController();
-    const response = await tools
-      .get("add-todo")
-      .execute({ text: "buy milk" }, { signal: controller.signal });
+    const response = await callTool(
+      tools,
+      "add-todo",
+      { text: "buy milk" },
+      controller.signal
+    );
 
     expect(firstExecute).not.toHaveBeenCalled();
     expect(secondExecute).toHaveBeenCalledWith(
       { text: "buy milk" },
       { signal: controller.signal }
     );
-    expect(response).toEqual({
-      content: [{ type: "text", text: "second: buy milk" }],
-    });
+    expect(response).toBe("second: buy milk");
   });
 });

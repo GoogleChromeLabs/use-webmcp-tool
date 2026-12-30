@@ -15,36 +15,36 @@ import StaticCodeContainer from "../../components/StaticCodeContainer.astro";
 
 <HookDescription name={frontmatter.name}>
   The useWebMCP hook is useful for exposing a component's functionality to AI
-  agents as a <a href="https://github.com/webmachinelearning/webmcp">WebMCP</a>{" "}
-  "tool". WebMCP's imperative API (`document.modelContext.registerTool`) is
+  agents or other documents as a <a href="https://webmachinelearning.github.io/webmcp/">WebMCP</a>{" "}
+  "tool". WebMCP's API (`window.toolManager.registerTool`) is
   lifecycle-bound — a tool should exist only while the UI that backs it is on
   screen — which maps naturally onto a React component. The hook registers your
   tool on mount and unregisters it on unmount, keeps the agent calling your
   latest `execute` callback (no stale closures, no re-registration churn),
   feature-detects so it's a safe no-op during SSR and in browsers without
-  WebMCP (briefly re-checking after mount, since extensions often inject the
-  API late), and normalizes whatever you return into a valid tool response —
-  turning errors from uncancelled calls into an `{ isError: true }` result along the way.
+  WebMCP (briefly re-checking after mount, since extensions may inject the
+  API late), and passes return values and rejections straight through to the
+  browser so they match your declared `outputSchema` and surface as
+  `ToolExecutionError` on failure.
 </HookDescription>
 
 <div class="reference">
   ### Parameters
 
-  `useWebMCP` accepts a single configuration object:
+  `useWebMCP(tool, options?)` accepts a `ToolManagerTool` definition (without `signal`) and an optional React hook options object:
 
   <div class="table-container">
-  | Name         | Type     | Description |
-  | ------------ | -------- | ----------- |
-  | name         | string   | The tool's identifier, e.g. `"add-todo"`. |
-  | description  | string   | A natural-language description the agent uses to decide when to call the tool. |
-  | inputSchema  | object   | Optional JSON Schema describing the tool's arguments (`type`, `properties`, `required`). |
-  | outputSchema | object   | Optional JSON Schema describing the structure of the tool's result. When set, the return value (after `formatOutput`, if provided) is passed through untouched instead of being wrapped in an MCP `{ content }` envelope. Agents may reject results that don't validate against it. |
-  | annotations  | object   | Optional metadata about the tool's behavior (`readOnlyHint`, `untrustedContentHint`, `consequentialHint`). |
-  | execute      | function | `(args, { signal }) => result \| Promise<result>`. Runs your client-side logic and returns a result for the agent. `signal` is an `AbortSignal` to handle cancellation. |
-  | enabled      | boolean  | Optional, defaults to `true`. The tool is registered only while `true` — handy for auth-gated or state-dependent tools. |
-  | pending      | boolean  | Optional, defaults to `false`. While `true` (e.g. while the tool's data loads), tells the browser via `document.modelContext.waitForToolsUntil()` that the page's tools aren't ready yet. Each registration is also signalled until it settles. No-op where unsupported. |
-  | formatOutput | function | Optional `(result, args) => any` to shape the value before it's normalized into a tool response (or returned directly when `outputSchema` is set). |
-  | onError      | function | Optional `(error) => void` side effect invoked when `execute` throws or returns an `Error` (before the error is returned as an `isError` result, or rethrown when `outputSchema` is set). Not called once `signal` has aborted: a cancelled call rejects instead. |
+  | Name                         | Type     | Description |
+  | ---------------------------- | -------- | ----------- |
+  | tool.name                    | string   | The tool's identifier, e.g. `"add-todo"`. |
+  | tool.naturalLanguageProperties | object | Optional `{ title?, description, inputSchema, outputSchema, annotations? }` describing the tool for agents. Only tools with `naturalLanguageProperties` are exposed to the browser agent; `annotations` supports `effectHint` (`"unknown" \| "none" \| "modifies" \| "consequential"`), `outputTrustHint` (`"unknown" \| "trusted" \| "untrusted"`), and `audienceHint` (`"unknown" \| "user" \| "developer"`). |
+  | tool.execute                 | function | `(args, { signal }) => result \| Promise<result>`. Runs your client-side logic and returns a result for the caller. `signal` is an `AbortSignal` to handle cancellation. |
+  | tool.exposedToOrigins        | string[] | Optional list of origins allowed to discover and execute this tool via `ToolSource` (besides same-origin documents). |
+  | tool.composedUnderAncestorOrigins | string[] | Optional list of ancestor origins under which the browser agent may compose this tool (or `["*"]` for any origin). |
+  | options.enabled              | boolean  | Optional, defaults to `true`. The tool is registered only while `true` — handy for auth-gated or state-dependent tools. |
+  | options.pending              | boolean  | Optional, defaults to `false`. While `true` (e.g. while the tool's data loads), tells the browser via `window.toolManager.waitForToolsUntil()` that the page's tools aren't ready yet. Each registration is also signalled until it settles. |
+  | options.formatOutput         | function | Optional `(result, args) => any` to shape the value before it's returned to the browser. |
+  | options.onError              | function | Optional `(error) => void` side effect invoked when `execute` throws or returns an `Error` (before the error is rethrown). Not called once `signal` has aborted: a cancelled call rejects instead. |
   </div>
 
   ### Return Values
@@ -54,9 +54,9 @@ import StaticCodeContainer from "../../components/StaticCodeContainer.astro";
   <div class="table-container">
   | Name       | Type            | Description |
   | ---------- | --------------- | ----------- |
-  | supported  | boolean         | Whether `document.modelContext` exists in this environment. If absent at mount, the hook re-checks briefly (extensions may inject the API late) and flips this to `true` when it appears. |
+  | supported  | boolean         | Whether `window.toolManager` exists in this environment. If absent at mount, the hook re-checks briefly (extensions may inject the API late) and flips this to `true` when it appears. |
   | registered | boolean         | Whether the tool is currently registered with the browser. |
-  | error      | Error \| null   | A registration error, e.g. a `NotAllowedError` when the `tools` permissions policy is disabled. |
+  | error      | Error \| null   | A registration error, e.g. an `InvalidStateError` for a duplicate or invalid tool name, a `SecurityError` for an untrustworthy origin, or a `TypeError` for an invalid schema. |
   </div>
 </div>
 
@@ -70,10 +70,10 @@ import StaticCodeContainer from "../../components/StaticCodeContainer.astro";
 ```jsx
 import * as React from "react";
 import { useWebMCP } from "@uidotdev/usehooks";
-import { installModelContextShim } from "./modelContextShim";
+import { installToolManagerShim } from "./toolManagerShim";
 
-// Lets the preview run without a real WebMCP agent (see modelContextShim.js).
-installModelContextShim();
+// Lets the preview run without a real WebMCP browser implementation.
+installToolManagerShim();
 
 let nextId = 1;
 
@@ -93,22 +93,34 @@ export default function App() {
   // The whole integration: this component owns the `add-todo` tool. It registers
   // on mount and unregisters on unmount. `execute` closes over `addTodo`, which
   // is a stable useCallback that reads todos via a functional update — so the
-  // agent always reaches live state. (Handlers that capture render state get the
-  // last *committed* render's value — see the proposal for details.)
+  // agent always reaches live state.
   const { supported, registered } = useWebMCP({
     name: "add-todo",
-    description: "Add a new item to the user's active todo list",
-    inputSchema: {
-      type: "object",
-      properties: {
-        text: { type: "string", description: "The text content of the todo item" },
+    naturalLanguageProperties: {
+      description: "Add a new item to the user's active todo list",
+      inputSchema: {
+        type: "object",
+        properties: {
+          text: { type: "string", description: "The text content of the todo item" },
+        },
+        required: ["text"],
       },
-      required: ["text"],
+      outputSchema: {
+        type: "object",
+        properties: {
+          id: { type: "number" },
+          text: { type: "string" },
+        },
+        required: ["id", "text"],
+      },
+      annotations: {
+        effectHint: "modifies",
+        outputTrustHint: "trusted",
+        audienceHint: "user",
+      },
     },
     execute({ text }) {
-      const todo = addTodo(text);
-      // Return a plain string — the hook wraps it as { content: [{ type, text }] }.
-      return `Added todo #${todo.id}: "${todo.text}"`;
+      return addTodo(text);
     },
   });
 
@@ -120,7 +132,7 @@ export default function App() {
         <span className={registered ? "ready" : ""} />
         <label>
           {!supported
-            ? "document.modelContext unavailable"
+            ? "window.toolManager unavailable"
             : registered
             ? "🤖 Tool “add-todo” registered — an agent can call it"
             : "Registering…"}
@@ -152,31 +164,36 @@ export default function App() {
   );
 }
 
-// Stands in for a browser-integrated agent: it discovers the page's tools and
-// invokes one through the very same document.modelContext API an agent uses.
+// Stands in for an in-page agent: it discovers the page's tools via ToolSource
+// and invokes one through Tool.execute().
 function AgentConsole() {
   const [text, setText] = React.useState("Buy oat milk");
   const [response, setResponse] = React.useState(null);
+  const [tools, setTools] = React.useState([]);
+
+  React.useEffect(() => {
+    if (typeof ToolSource === "undefined") return;
+    const controller = new AbortController();
+    const source = new ToolSource(window, { signal: controller.signal });
+    source.onchange = () => setTools([...source.tools]);
+    return () => controller.abort();
+  }, []);
 
   const sendAsAgent = async () => {
     try {
-      // Both Chrome's WebMCP extension and the demo shim share this surface:
-      // getTools() is async, and executeTool takes the tool object (not its
-      // name) plus the arguments as a JSON string, resolving with the MCP
-      // response serialized as a JSON string.
-      const tools = await document.modelContext.getTools();
       const tool = tools.find((t) => t.name === "add-todo");
       if (!tool) throw new Error('Tool "add-todo" is not registered');
-      const raw = await document.modelContext.executeTool(
-        tool,
-        JSON.stringify({ text })
-      );
-      setResponse(typeof raw === "string" ? JSON.parse(raw) : raw);
+      const result = await tool.execute({ text });
+      setResponse(result);
     } catch (error) {
-      setResponse({
-        content: [{ type: "text", text: String(error) }],
-        isError: true,
-      });
+      if (
+        typeof ToolExecutionError !== "undefined" &&
+        error instanceof ToolExecutionError
+      ) {
+        setResponse({ error: error.message, cause: error.cause });
+      } else {
+        setResponse({ error: String(error) });
+      }
     }
   };
 

@@ -1,7 +1,7 @@
 {
   "name": "use-webmcp-tool",
   "version": "0.5.0",
-  "description": "React hook for registering WebMCP tools (document.modelContext) with lifecycle-managed registration and MCP result normalization.",
+  "description": "React hook for registering WebMCP tools (window.toolManager) with lifecycle-managed registration.",
   "type": "module",
   "main": "./useWebMCP.js",
   "module": "./useWebMCP.js",
@@ -18,7 +18,7 @@
   ],
   "sideEffects": false,
   "scripts": {
-    "test": "vitest run"
+    "test": "vitest run --typecheck"
   },
   "repository": {
     "type": "git",
@@ -34,8 +34,8 @@
     "react",
     "react-hook",
     "hooks",
-    "model-context",
-    "modelcontext",
+    "tool-manager",
+    "toolmanager",
     "ai",
     "agent"
   ],
@@ -49,9 +49,10 @@
     "jsdom": "^26.1.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "typescript": "^7.1.2",
     "vitest": "^5.0.0"
   },
   "dependencies": {
-    "webmcp-types": "^0.2.1"
+    "webmcp-types": "github:frostyhand/webmcp-types#tool-manager"
   }
 }
